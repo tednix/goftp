@@ -13,8 +13,9 @@ import (
 )
 
 // stubDirReplyFTPServer is a minimal FTP server that answers every MKD and
-// every PWD with one fixed reply line. It keeps no directories: the tests
-// here are about how the client reads the reply.
+// every PWD with one fixed reply line. With an empty reply it closes the
+// connection instead of answering. It keeps no directories: the tests here
+// are about how the client reads the reply.
 type stubDirReplyFTPServer struct {
 	listener net.Listener
 	reply    string
@@ -56,6 +57,9 @@ func (s *stubDirReplyFTPServer) handleControl(conn net.Conn) {
 		case "FEAT":
 			fmt.Fprintf(conn, "211-Features:\r\n SIZE\r\n211 End\r\n")
 		case "MKD", "PWD":
+			if s.reply == "" {
+				return
+			}
 			fmt.Fprintf(conn, "%s\r\n", s.reply)
 		case "QUIT":
 			fmt.Fprintf(conn, "221 bye\r\n")
@@ -66,8 +70,9 @@ func (s *stubDirReplyFTPServer) handleControl(conn net.Conn) {
 	}
 }
 
-// dialStubDirReply starts a stub that answers MKD and PWD with reply and
-// returns a client connected to it.
+// dialStubDirReply starts a stub that answers MKD and PWD with reply, or
+// closes the connection on them when reply is empty, and returns a client
+// connected to it.
 func dialStubDirReply(t *testing.T, reply string) *Client {
 	server := newStubDirReplyFTPServer(t, reply)
 	t.Cleanup(func() { server.listener.Close() })
@@ -129,6 +134,17 @@ func TestMkdirRefusedKeepsReplyCode(t *testing.T) {
 	}
 }
 
+// A connection that is lost before the reply to MKD arrives is an error. No
+// reply is not a 257 reply.
+func TestMkdirLostConnectionIsError(t *testing.T) {
+	c := dialStubDirReply(t, "")
+
+	dir, err := c.Mkdir("Reconeyez/site")
+	if err == nil {
+		t.Fatalf("Mkdir returned %q and no error although the server never replied", dir)
+	}
+}
+
 // For PWD the path is the answer, so a 257 without one stays an error.
 func TestGetwdNeedsQuotedPath(t *testing.T) {
 	c := dialStubDirReply(t, "257 Directory created successfully")
@@ -136,5 +152,23 @@ func TestGetwdNeedsQuotedPath(t *testing.T) {
 	dir, err := c.Getwd()
 	if err == nil {
 		t.Fatalf("Getwd returned %q for a reply with no path in it", dir)
+	}
+	// Any other failure, such as a refused login, must not pass this test.
+	want := "failed parsing directory name: Directory created successfully"
+	if err.Error() != want {
+		t.Errorf("Getwd error = %q, want %q", err, want)
+	}
+}
+
+// The control for the test above: with a quoted path Getwd returns it.
+func TestGetwdQuotedPath(t *testing.T) {
+	c := dialStubDirReply(t, `257 "/Reconeyez" is the current directory`)
+
+	dir, err := c.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dir != "/Reconeyez" {
+		t.Errorf("Getwd returned %q, want %q", dir, "/Reconeyez")
 	}
 }
