@@ -48,7 +48,8 @@ func (c *Client) Rename(from, to string) error {
 }
 
 // Mkdir creates directory "path". The returned string is how the client
-// should refer to the created directory.
+// should refer to the created directory. It is empty when the server
+// confirmed the directory without naming it.
 func (c *Client) Mkdir(path string) (string, error) {
 	pconn, err := c.getIdleConn()
 	if err != nil {
@@ -68,7 +69,12 @@ func (c *Client) Mkdir(path string) (string, error) {
 
 	dir, err := extractDirName(msg)
 	if err != nil {
-		return "", err
+		// Only a 257 reply gets here, and extractDirName fails for one
+		// reason: the reply has no quoted path. The reply code alone says
+		// that the directory was created. Some servers leave out the path
+		// that RFC 959 shows and answer "257 Directory created
+		// successfully". The name is then unknown, but that is no failure.
+		return "", nil
 	}
 
 	return dir, nil
