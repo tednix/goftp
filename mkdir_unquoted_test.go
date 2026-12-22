@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -19,6 +20,8 @@ import (
 type stubDirReplyFTPServer struct {
 	listener net.Listener
 	reply    string
+	// dirCommands counts the MKD and PWD commands that arrived.
+	dirCommands int32
 }
 
 func newStubDirReplyFTPServer(t *testing.T, reply string) *stubDirReplyFTPServer {
@@ -57,6 +60,7 @@ func (s *stubDirReplyFTPServer) handleControl(conn net.Conn) {
 		case "FEAT":
 			fmt.Fprintf(conn, "211-Features:\r\n SIZE\r\n211 End\r\n")
 		case "MKD", "PWD":
+			atomic.AddInt32(&s.dirCommands, 1)
 			if s.reply == "" {
 				return
 			}
@@ -74,6 +78,13 @@ func (s *stubDirReplyFTPServer) handleControl(conn net.Conn) {
 // closes the connection on them when reply is empty, and returns a client
 // connected to it.
 func dialStubDirReply(t *testing.T, reply string) *Client {
+	c, _ := dialStubDirReplyServer(t, reply)
+	return c
+}
+
+// dialStubDirReplyServer is dialStubDirReply for a test that also asks the
+// stub what it received.
+func dialStubDirReplyServer(t *testing.T, reply string) (*Client, *stubDirReplyFTPServer) {
 	server := newStubDirReplyFTPServer(t, reply)
 	t.Cleanup(func() { server.listener.Close() })
 
@@ -88,7 +99,7 @@ func dialStubDirReply(t *testing.T, reply string) *Client {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Close() })
-	return c
+	return c, server
 }
 
 // A 257 reply means that the directory was created, with or without the
@@ -135,13 +146,25 @@ func TestMkdirRefusedKeepsReplyCode(t *testing.T) {
 }
 
 // A connection that is lost before the reply to MKD arrives is an error. No
-// reply is not a 257 reply.
+// reply is not a 257 reply. The error is the one of the lost connection, as
+// before: temporary, so a caller may try again, and without a reply code.
 func TestMkdirLostConnectionIsError(t *testing.T) {
-	c := dialStubDirReply(t, "")
+	c, server := dialStubDirReplyServer(t, "")
 
 	dir, err := c.Mkdir("Reconeyez/site")
 	if err == nil {
 		t.Fatalf("Mkdir returned %q and no error although the server never replied", dir)
+	}
+	fe, ok := err.(Error)
+	if !ok {
+		t.Fatalf("want a goftp Error, got %T: %v", err, err)
+	}
+	if !fe.Temporary() || fe.Code() != 0 {
+		t.Errorf("want a temporary error without a reply code, got temporary=%v code=%d: %v", fe.Temporary(), fe.Code(), err)
+	}
+	// The connection must have been lost on the MKD, not during the login.
+	if n := atomic.LoadInt32(&server.dirCommands); n != 1 {
+		t.Errorf("the server received %d MKD commands, want 1", n)
 	}
 }
 
